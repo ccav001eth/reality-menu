@@ -21,6 +21,9 @@
 #                           1 只给订阅做 HTTPS 入口，不承载节点流量；失败不会改成明文冒充成功。
 #                           已有 sub.env 且未设置本变量时沿用其中的 TUNNEL，不拆掉已有 HTTPS。
 #   BLOCK_CN                默认 0。1 把 geoip:cn / geosite:cn 送进黑洞（国内网站经本节点将打不开）
+#   FORCE_NEW_KEYS          默认 0。非交互 install 重跑时，默认复用已有 Reality 的端口、SNI、UUID、
+#                           密钥和 shortId，旧链接保持可用；设为 1 强制生成新密钥（旧链接失效）
+#   BACKUP_KEEP             每个文件保留的 .bak 备份份数，默认 5，更早的备份自动删除
 #
 # 不会做：整机升级已安装软件包、修改 apt 源、删除 apt/dpkg 锁、改内核、重启机器、自动升级 Xray、
 #         把 Reality 挪离 443、默认开启 limitFallback、默认安装 Cloudflare 订阅隧道或数据隧道、
@@ -53,8 +56,16 @@ DEFAULT_SNI=addons.mozilla.org
 XRAY_PIN=v26.7.28
 XRAY_MINCLIENT_FROM=26.7.11
 XRAY_MLKEM_FROM=26.9.8
+# 其余二进制与 Xray 一样钉版 + sha256 校验，不再浮动拉 latest（哈希为钉版时从官方 release 实测）。
+# 升级时改这里的版本号，并同步更新 asset_sha256() 里的哈希。arm / 386 暂未内置哈希，下载时会告警放行。
+HYSTERIA_VERSION=v2.14.0
+HYSTERIA_TAG=app/v2.14.0
+CLOUDFLARED_VERSION=2026.11.2
+SCANNER_VERSION=v0.2.3
 AUTO=${AUTO:-0}
 if [ -n "${XRAY_VERSION+x}" ]; then XRAY_VERSION_SET=1; else XRAY_VERSION_SET=0; XRAY_VERSION=$XRAY_PIN; fi
+if [ -n "${PORT+x}" ] && [ -n "$PORT" ]; then PORT_SET=1; else PORT_SET=0; fi
+if [ -n "${SNI+x}" ] && [ -n "$SNI" ]; then SNI_SET=1; else SNI_SET=0; fi
 
 warn() { printf '警告：%s\n' "$*" >&2; }
 
@@ -277,10 +288,33 @@ ensure_epel() {
   pkg_install epel-release || pkg_install oracle-epel-release-el9
 }
 
+asset_sha256() {
+  # $1 = hysteria|cloudflared|scanner，$2 = arch。没有内置哈希时输出空。
+  case "$1:$2" in
+    hysteria:amd64) printf '%s\n' 'fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2' ;;
+    hysteria:arm64) printf '%s\n' 'e7c52241299fe85aba11e9d36e85d8d88ddbb5799ac0e33d272219d20e313bab' ;;
+    cloudflared:amd64) printf '%s\n' '56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf' ;;
+    cloudflared:arm64) printf '%s\n' '04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281' ;;
+    scanner:amd64) printf '%s\n' 'a55595446de9f1c2e6c5c3cd766a7320a11115947df48f101749bb62c8055592' ;;
+    scanner:arm64) printf '%s\n' '27bdd3e53d4391c66c8df3391d3c3fb5eb2dc356125f2fb33ac58fcaaf8f88b3' ;;
+    *) printf '\n' ;;
+  esac
+}
+
 download_bin() {
-  local url=$1 dest=$2 tmp
+  local url=$1 dest=$2 want=${3:-} tmp got
   tmp=$(mktemp)
   if curl -fL --retry 3 --retry-delay 2 --max-time 180 -o "$tmp" "$url"; then
+    if [ -n "$want" ]; then
+      got=$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')
+      if [ "$got" != "$want" ]; then
+        echo "下载校验失败：${url} 的 sha256 与内置值不符，已丢弃。" >&2
+        rm -f "$tmp"
+        return 1
+      fi
+    else
+      warn "未内置该架构的 sha256，跳过校验：${url}"
+    fi
     chmod 755 "$tmp"
     mv "$tmp" "$dest"
     return 0
@@ -486,10 +520,15 @@ xray_test() {
 }
 
 make_backup() {
-  local f=$1 bak
+  local f=$1 bak keep=${BACKUP_KEEP:-5} old
   [ -f "$f" ] || return 1
+  case "$keep" in *[!0-9]*|'') keep=5 ;; esac
+  if [ "$keep" -lt 1 ]; then keep=5; fi
   bak="${f}.bak.$(date +%Y%m%d%H%M%S).$$"
   cp -a "$f" "$bak" || return 1
+  ls -t "${f}.bak."* 2>/dev/null | tail -n "+$((keep + 1))" | while IFS= read -r old; do
+    rm -f "$old"
+  done
   printf '%s\n' "$bak"
 }
 
@@ -526,6 +565,37 @@ except Exception:
 for rule in (cfg.get("routing") or {}).get("rules") or []:
     if "geosite:cn" in (rule.get("domain") or []) or "geoip:cn" in (rule.get("ip") or []):
         sys.exit(0)
+sys.exit(1)
+PY
+}
+
+existing_reality_params() {
+  # 读已有配置里的 Reality 入站，依次输出 5 行：port、uuid、privateKey、shortId、serverName。
+  # 没有可用的 Reality 入站时返回非 0 且不输出。install 幂等复用靠它。
+  [ -f "$CONF" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 - "$CONF" <<'PY'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+for ib in cfg.get("inbounds") or []:
+    ss = ib.get("streamSettings") or {}
+    if ib.get("protocol") != "vless" or ss.get("security") != "reality":
+        continue
+    rs = ss.get("realitySettings") or {}
+    clients = (ib.get("settings") or {}).get("clients") or []
+    uuid = clients[0].get("id", "") if clients else ""
+    priv = rs.get("privateKey", "")
+    if not uuid or not priv:
+        sys.exit(1)
+    print(ib.get("port", ""))
+    print(uuid)
+    print(priv)
+    print((rs.get("shortIds") or [""])[0])
+    print((rs.get("serverNames") or [""])[0])
+    sys.exit(0)
 sys.exit(1)
 PY
 }
@@ -975,6 +1045,9 @@ After=network.target
 ExecStart=/usr/bin/env python3 $SUBPY
 Restart=always
 RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
 [Install]
 WantedBy=multi-user.target
 SVCEOF
@@ -1132,15 +1205,18 @@ unit_serves_port() {
 }
 
 ensure_cloudflared() {
-  local arch url
+  local arch url cur=""
   if ! systemd_booted; then
     echo "没有 systemd，不能常驻 cloudflared。" >&2
     return 1
   fi
   arch=$(linux_arch) || { echo "认不出 CPU 架构，不能下载 cloudflared。" >&2; return 1; }
-  if [ ! -x /usr/local/bin/cloudflared ]; then
-    url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${arch}"
-    if ! download_bin "$url" /usr/local/bin/cloudflared; then
+  if [ -x /usr/local/bin/cloudflared ]; then
+    cur=$(/usr/local/bin/cloudflared --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+  fi
+  if [ "$cur" != "$CLOUDFLARED_VERSION" ]; then
+    url="https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${arch}"
+    if ! download_bin "$url" /usr/local/bin/cloudflared "$(asset_sha256 cloudflared "$arch")"; then
       echo "下载 cloudflared 失败。" >&2
       return 1
     fi
@@ -1968,6 +2044,9 @@ render_fail2ban_jail() {
   else
     printf 'logpath = %s\n' "$logpath"
   fi
+  printf '%s\n' "findtime = 10m"
+  printf '%s\n' "maxretry = 5"
+  printf '%s\n' "bantime = 1h"
 }
 
 setup_fail2ban() {
@@ -2404,13 +2483,16 @@ save_hy2_link() {
 }
 
 install_hysteria_binary() {
-  local arch url
+  local arch url cur=""
   arch=$(linux_arch) || { warn "认不出 CPU 架构，跳过 Hysteria2。"; return 1; }
-  if [ -x /usr/local/bin/hysteria ] && /usr/local/bin/hysteria version >/dev/null 2>&1; then
+  if [ -x /usr/local/bin/hysteria ]; then
+    cur=$(/usr/local/bin/hysteria version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+  fi
+  if [ "$cur" = "$HYSTERIA_VERSION" ]; then
     return 0
   fi
-  url="https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-${arch}"
-  if ! download_bin "$url" /usr/local/bin/hysteria; then
+  url="https://github.com/HyNetworks/hysteria/releases/download/${HYSTERIA_TAG}/hysteria-linux-${arch}"
+  if ! download_bin "$url" /usr/local/bin/hysteria "$(asset_sha256 hysteria "$arch")"; then
     warn "下载 apernet/hysteria 失败，已跳过备用节点。"
     return 1
   fi
@@ -2579,6 +2661,20 @@ collect_options() {
     cur_tunnel=1
   fi
   if [ "$AUTO" = 1 ]; then
+    if [ "$PORT_SET" != 1 ] || [ "$SNI_SET" != 1 ]; then
+      local existing ep es
+      existing=$(existing_reality_params || true)
+      if [ -n "$existing" ]; then
+        ep=$(printf '%s\n' "$existing" | sed -n '1p')
+        es=$(printf '%s\n' "$existing" | sed -n '5p')
+        if [ "$PORT_SET" != 1 ] && validate_port "$ep"; then
+          PORT=$ep
+        fi
+        if [ "$SNI_SET" != 1 ] && [ -n "$es" ]; then
+          SNI=$es
+        fi
+      fi
+    fi
     PORT=${PORT:-443}
     SNI=$(normalize_sni "${SNI:-$DEFAULT_SNI}")
     if [ -z "${BLOCK_CN+x}" ] || [ -z "${BLOCK_CN}" ]; then
@@ -2660,18 +2756,43 @@ deploy() {
   else
     echo "无法读取已安装的 Xray 版本，未写入 minClientVer。若 OpenClash / FlClash 被拒绝，请在 realitySettings 中加入 \"minClientVer\": \"1.0.0\" 后重启 Xray。"
   fi
-  local bin keys
+  local bin keys reused=0
   bin=$(xray_bin) || { echo "安装后仍找不到 xray"; return 1; }
-  UUID=$("$bin" uuid) || { echo "生成 UUID 失败"; return 1; }
-  keys=$("$bin" x25519) || { echo "生成 Reality 密钥失败"; return 1; }
-  PRIV=$(printf '%s\n' "$keys" | awk -F': ' '/Private/{print $2; exit}')
-  PUB=$(printf '%s\n' "$keys" | awk -F': ' '/Public|Password/{print $2; exit}')
-  if [ -z "$PRIV" ] || [ -z "$PUB" ]; then
-    echo "解析 xray x25519 输出失败"
-    printf '%s\n' "$keys" >&2
-    return 1
+  if [ "$AUTO" = 1 ] && [ "$(env_flag FORCE_NEW_KEYS 0)" != 1 ]; then
+    local existing euuid epriv esid epub=""
+    existing=$(existing_reality_params || true)
+    if [ -n "$existing" ]; then
+      euuid=$(printf '%s\n' "$existing" | sed -n '2p')
+      epriv=$(printf '%s\n' "$existing" | sed -n '3p')
+      esid=$(printf '%s\n' "$existing" | sed -n '4p')
+      if [ -s "$PUBF" ]; then
+        epub=$(head -n 1 "$PUBF" | tr -d '[:space:]')
+      fi
+      if [ -z "$epub" ] && [ -f "$LINKF" ]; then
+        epub=$(grep -o 'pbk=[^&#]*' "$LINKF" | head -n 1 | cut -d= -f2 || true)
+      fi
+      if [ -n "$euuid" ] && [ -n "$epriv" ] && [ -n "$epub" ]; then
+        UUID=$euuid
+        PRIV=$epriv
+        PUB=$epub
+        SID=$esid
+        reused=1
+        echo "检测到已有 Reality 配置：复用现有 UUID、密钥和 shortId，旧链接保持可用（如需换新密钥，设置 FORCE_NEW_KEYS=1 再执行 install）。"
+      fi
+    fi
   fi
-  SID=$(openssl rand -hex 8)
+  if [ "$reused" != 1 ]; then
+    UUID=$("$bin" uuid) || { echo "生成 UUID 失败"; return 1; }
+    keys=$("$bin" x25519) || { echo "生成 Reality 密钥失败"; return 1; }
+    PRIV=$(printf '%s\n' "$keys" | awk -F': ' '/Private/{print $2; exit}')
+    PUB=$(printf '%s\n' "$keys" | awk -F': ' '/Public|Password/{print $2; exit}')
+    if [ -z "$PRIV" ] || [ -z "$PUB" ]; then
+      echo "解析 xray x25519 输出失败"
+      printf '%s\n' "$keys" >&2
+      return 1
+    fi
+    SID=$(openssl rand -hex 8)
+  fi
   prepare_xray_backup || { echo "备份旧配置失败，已中止，未改配置。"; return 1; }
   if ! write_xray_config "$CONF" "$PORT" "$SNI" "$UUID" "$PRIV" "$SID" "$minflag" "$(env_flag BLOCK_CN 0)"; then
     echo "写入 Xray 配置失败。"
@@ -2712,7 +2833,7 @@ deploy() {
     if ! sub_enable; then
       echo "HTTPS 订阅未就绪。没有可用的订阅 URL。" >&2
       echo "Xray 仍使用刚才测试通过的配置，密钥没有因这次失败被更换。" >&2
-      echo "请只重试菜单 8。再次执行 install 会生成新的 Reality 密钥。" >&2
+      echo "请只重试菜单 8，不需要重装 Reality。" >&2
       sub_rc=1
     fi
   else
@@ -2893,9 +3014,15 @@ PY
     *) warn "RealiTLScanner 官方发布包只有 linux amd64/arm64，当前架构 ${arch:-未知}，无法扫描。"; return ;;
   esac
   mkdir -p "$(dirname "$SCANNER")"
-  if [ ! -x "$SCANNER" ]; then
-    echo "正在下载 XTLS/RealiTLScanner ..."
-    if ! download_bin "https://github.com/XTLS/RealiTLScanner/releases/latest/download/RealiTLScanner-linux-${arch}" "$SCANNER"; then
+  local scanner_sum want_sum
+  want_sum=$(asset_sha256 scanner "$arch")
+  scanner_sum=""
+  if [ -x "$SCANNER" ]; then
+    scanner_sum=$(sha256sum "$SCANNER" 2>/dev/null | awk '{print $1}')
+  fi
+  if [ "$scanner_sum" != "$want_sum" ]; then
+    echo "正在下载 XTLS/RealiTLScanner ${SCANNER_VERSION} ..."
+    if ! download_bin "https://github.com/XTLS/RealiTLScanner/releases/download/${SCANNER_VERSION}/RealiTLScanner-linux-${arch}" "$SCANNER" "$want_sum"; then
       warn "下载 RealiTLScanner 失败。"
       return
     fi
